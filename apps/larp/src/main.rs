@@ -10,6 +10,8 @@ mod heap_events;
 mod hooks;
 mod inspect;
 mod mips;
+#[cfg(windows)]
+mod nvprofile;
 mod pieces;
 mod run;
 mod shader;
@@ -126,6 +128,20 @@ enum Command {
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
+    /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
+    /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
+    #[cfg(windows)]
+    NvProfile {
+        /// Set the shader heap to 1024 or 2048 MiB (requires Administrator).
+        #[arg(long, value_name = "MB")]
+        mb: Option<u32>,
+        /// Remove the "Bandaid (shader heap)" profile (requires Administrator).
+        #[arg(long, conflicts_with_all = ["mb", "exes"])]
+        remove: bool,
+        /// Extra executables to check by name or full path; --mb installs by basename.
+        #[arg(long = "exe", value_name = "EXE")]
+        exes: Vec<String>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -297,8 +313,88 @@ fn main() -> Result<()> {
             stream_budget,
             card_budget,
             title_args,
-        } => run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args),
+        } => {
+            // NVIDIA's shader heap for this executable as the driver will apply it
+            // (`nv-profile`), said in the log before the title starts: the driver's
+            // 512 MiB default is a known cause of 0x887A0005 Device Lost.
+            #[cfg(windows)]
+            shader_heap_check(nvprofile::startup_heap(nvprofile::own_path()));
+            run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
+        }
         Command::Config => show_config(),
+        #[cfg(windows)]
+        Command::NvProfile { mb, remove, exes } => {
+            if remove {
+                nvprofile::remove()
+            } else if let Some(mb) = mb {
+                let names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);
+                nvprofile::install(mb, &names)
+            } else {
+                nvprofile::status(&exes)
+            }
+        }
+    }
+}
+
+/// The shader heap read at the start (`None`: no NVIDIA driver or it could not be
+/// read), and whether `nv-profile --mb` would change that same profile. Warns when the
+/// heap is under 1024 MiB, with the command that fixes it; `LARP_NO_ADVISOR=1`
+/// silences the warning.
+#[cfg(windows)]
+fn shader_heap_check(read: Option<(Option<u32>, bool)>) {
+    let Some((mb, same_profile)) = read else { return };
+    match mb {
+        None => println!("nvidia         shader heap: 512 MiB, the driver's default"),
+        Some(mb) => println!("nvidia         shader heap: {mb} MiB, from the driver profile"),
+    }
+    if !same_profile || mb.is_some_and(|mb| mb >= 1024) {
+        return;
+    }
+    if std::env::var("LARP_NO_ADVISOR").is_ok_and(|v| v.trim() == "1") {
+        return;
+    }
+    eprintln!("[advisor] NVIDIA shader heap is at default 512 MiB (can cause 0x887A0005 Device Lost crashes).");
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "bandaid.exe".to_owned());
+    eprintln!("[advisor] Fix once from an Administrator PowerShell: {}", nv_heap_command(&exe));
+}
+
+/// `nv-profile --mb 2048` for `exe`: the bare path when it needs no quoting, which
+/// runs in cmd.exe and PowerShell alike; otherwise a PowerShell call with the path as
+/// a literal single-quoted string (quotes doubled), so `$` and backticks in a folder
+/// name are not expanded. An administrator PowerShell starts in `System32`, where a
+/// bare `bandaid.exe` is not found, so the path is given in full.
+#[cfg(any(windows, test))]
+fn nv_heap_command(exe: &str) -> String {
+    let bare = exe
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '\\' | ':' | '.' | '_' | '-'));
+    if bare {
+        return format!("{exe} nv-profile --mb 2048");
+    }
+    let mut quoted = String::with_capacity(exe.len() + 2);
+    for c in exe.chars() {
+        // PowerShell also reads the typographic single quotes as quotes.
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            quoted.push(c);
+        }
+        quoted.push(c);
+    }
+    format!("& '{quoted}' nv-profile --mb 2048")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::nv_heap_command;
+
+    #[test]
+    fn the_heap_fix_quotes_paths_for_powershell() {
+        assert_eq!(nv_heap_command(r"C:\Games\bandaid.exe"), r"C:\Games\bandaid.exe nv-profile --mb 2048");
+        assert_eq!(
+            nv_heap_command(r"C:\My Games\it's\bandaid.exe"),
+            r"& 'C:\My Games\it''s\bandaid.exe' nv-profile --mb 2048"
+        );
     }
 }
 
